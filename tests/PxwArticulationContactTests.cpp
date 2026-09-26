@@ -56,6 +56,7 @@ struct Fixture
         material = physics->createMaterial(0.5f, 0.5f, 0.0f);
 
         PxShape* groundShape = physics->createShape(PxBoxGeometry(20.0f, 20.0f, 0.5f), *material, true);
+        SetShapeSimulationFilterData(groundShape, 3, 0, 0, 0);
         PxRigidStatic* ground = physics->createRigidStatic(PxTransform(PxVec3(0.0f, 0.0f, -0.5f)));
         ground->attachShape(*groundShape);
         groundShape->release();
@@ -89,6 +90,7 @@ struct Fixture
     {
         PxPhysics* physics = GetGlobalPhysXWrapper().GetPhysics();
         PxShape* shape = physics->createShape(PxBoxGeometry(0.2f, 0.2f, 0.2f), *material, true);
+        SetShapeSimulationFilterData(shape, 4, 0, 0, 0);
         link->attachShape(*shape);
         shape->release();
         PxRigidBodyExt::updateMassAndInertia(*link, 100.0f);
@@ -240,6 +242,59 @@ int main()
         f.destroy();
     }
 
+    // Group filtering is independent of articulation self-collision and notification flags.
+    for (bool events : {false, true})
+    for (bool collides : {false, true})
+    {
+        SetGroupCollisionFlag(3, 4, collides);
+        check(GetGroupCollisionFlag(4, 3) == collides, "group table is symmetric");
+        Fixture f;
+        f.build(events);
+        ClearArticulationContactFlags();
+        f.step(120);
+        check((f.lower->getGlobalPose().p.z > 0) == collides,
+              "static/link physical response obeys group pair with either shader");
+        check(f.touched(f.lower) == (events && collides),
+              "static/link contact report obeys group pair and scene notification flag");
+        check(f.articulation->getArticulationFlags().isSet(PxArticulationFlag::eDISABLE_SELF_COLLISION),
+              "self-collision setting remains independent of group table");
+        f.destroy();
+        check(GetGroupCollisionFlag(3, 4) == collides, "scene teardown does not reset global groups");
+    }
+    ResetGroupCollisionFlags();
+    // Overlapping sibling links are eligible for self collision; adjacent links are not.
+    for (bool disabled : {false, true})
+    {
+        auto physics = GetGlobalPhysXWrapper().GetPhysics();
+        PxVec3 gravity(0);
+        auto scene = CreateSceneWithFlags(&gravity, PxPruningStructureType::eDYNAMIC_AABB_TREE,
+            PxSolverType::ePGS, false, PxwSceneFlag::eENABLE_CONTACT_EVENTS);
+        auto material = physics->createMaterial(0.5f,0.5f,0);
+        auto art = physics->createArticulationReducedCoordinate();
+        art->setArticulationFlag(PxArticulationFlag::eFIX_BASE,true);
+        art->setArticulationFlag(PxArticulationFlag::eDISABLE_SELF_COLLISION,disabled);
+        auto root = art->createLink(nullptr,PxTransform(PxIdentity));
+        auto rootShape = physics->createShape(PxSphereGeometry(0.1f),*material,true);
+        root->attachShape(*rootShape); rootShape->release();
+        PxArticulationLink* children[2];
+        for(int i=0;i<2;++i) {
+            children[i]=art->createLink(root,PxTransform(PxVec3(2.0f+0.1f*i,0,0)));
+            auto shape=physics->createShape(PxSphereGeometry(0.25f),*material,true);
+            children[i]->attachShape(*shape); shape->release();
+            auto joint=children[i]->getInboundJoint();
+            joint->setJointType(PxArticulationJointType::ePRISMATIC);
+            joint->setParentPose(PxTransform(PxVec3(2.0f+0.1f*i,0,0)));
+            joint->setMotion(PxArticulationAxis::eX,PxArticulationMotion::eFREE);
+        }
+        scene->addArticulation(*art);
+        ClearArticulationContactFlags();
+        for(int i=0;i<8;++i) { scene->simulate(1.0f/60); scene->fetchResults(true); }
+        PxU8 contacts[3]{}; GetArticulationContactFlags(art,contacts,3);
+        check((contacts[1]!=0 || contacts[2]!=0)==!disabled,"self-collision flag independently controls sibling contact reporting");
+        const auto separation=(children[1]->getGlobalPose().p-children[0]->getGlobalPose().p).magnitude();
+        check((separation>0.11f)==!disabled,"self-collision flag independently controls sibling physical response");
+        ReleaseArticulation(art); ReleaseScene(scene); material->release();
+    }
     ReleasePhysX();
 
     std::printf("\n%s (%d failure%s)\n", gFailures == 0 ? "PASSED" : "FAILED", gFailures,

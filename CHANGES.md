@@ -1,5 +1,45 @@
 # Native Plugin - Changes
 
+## SMPL humanoid interaction rollback (2026-09-26)
+
+Added a native pair of 24-link, 69-DOF humanoids using physical descriptors extracted from
+the application's SMPL prefab. It reproduced a second desync after the original TGS fix.
+The matching SDK now omits empty contact pairs from enhanced-determinism constraint
+partitioning in TGS and PGS, and preserves stable articulation-contact ordering in PGS.
+Self-collision and inter-humanoid collision remain enabled. Requires the rebuilt
+`PhysX_64.dll`; upgrade peers together, with snapshot format still at version 4.
+
+All 23 native tests, 24 humanoid matrix cases and 40 simpler interaction matrix cases pass
+(3,000 ticks per matrix case). All 54 managed tests pass against the staged and installed runtime.
+See [humanoid reproduction and delivery details](tests/HUMANOID_INTERACTION_REPRO.md).
+
+## TGS articulation interaction rollback (2026-09-26)
+
+The matching PhysX SDK now sorts TGS contact managers by shape transform-cache IDs when
+enhanced determinism is enabled, as PGS already does. This prevents differing speculative
+contact histories from changing solve order for interacting articulations. TGS and collision
+remain enabled; snapshot format remains version 4, but peers must upgrade together because
+the solve order changes. Requires the updated `PhysX_64.dll`, not just the wrapper DLL.
+
+Added `PxwArticulationInteractionTests`, 11 required interaction regression cases, a 40-case
+stress matrix and optional pre-step/contact telemetry. All 17 native tests, the 40-case
+matrix (3,000 ticks each), and 54 managed tests pass with the staged runtime. See
+[reproduction and delivery status](tests/ARTICULATION_INTERACTION_REPRO.md).
+
+## TD-1 readback and kinematic rollback (2026-09-26)
+
+Snapshot version 4 adds kinematic pending targets and movement/sleep phase alongside existing
+pose/velocity fields. Restore now restores the live velocities and this state immediately,
+including into a reconstructed world. Version 3 snapshots are rejected; upgrade peers together.
+The local PhysX SDK adds `PxCaptureKinematicRollbackState` / `PxRestoreKinematicRollbackState`
+for CPU scenes, without changing virtual tables or object layout. Matching PhysX DLLs must ship
+with PhysXUnity. GPU kinematic snapshot capture fails explicitly; it is not a supported rollback mode.
+
+Added `PxwReadbackTests` for all actor kinds, offset COM, capsule frames, kinematic replay and
+group filtering. Expanded and registered `PxwArticulationContactTests` with CTest for filtering
+and self-collision response/reporting. Existing contact accumulation semantics are unchanged.
+See `../physx5-for-unity/TD1_HANDOFF.md` for platform results, identities and managed migration.
+
 This document describes changes made to the native plugin: first the PhysX 5.6.1 upgrade, then the robot-removal / vehicle-support refactor.
 
 ## Arcade tuner support (2026-09-10)

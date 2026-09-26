@@ -22,7 +22,8 @@ namespace pxw
 		const PxU32 kStateMagic = 0x57444E55u;   // 'UNDW'
 		// v3 adds the vehicle integrator payload (wheels + drivetrain) alongside the
 		// chassis rigid body a vehicle already carried.
-		const PxU32 kStateVersion = 3u;
+		// v4 adds pending kinematic targets and movement/sleep phase. v3 is rejected.
+		const PxU32 kStateVersion = 4u;
 
 		const PxU64 kFnvOffsetBasis = 0xcbf29ce484222325ULL;
 		const PxU64 kFnvPrime = 0x100000001b3ULL;
@@ -113,6 +114,12 @@ namespace pxw
 			PxReal wakeCounter;
 			PxU32  flags;
 			PxU32  restTicks;
+		};
+
+		struct KinematicPayload
+		{
+			RigidPayload body;
+			PxKinematicRollbackState state;
 		};
 
 		struct ArticulationPayload
@@ -575,8 +582,9 @@ namespace pxw
 			switch (e.kind)
 			{
 			case PxwHandleKind::eRIGID_DYNAMIC:
-			case PxwHandleKind::eRIGID_KINEMATIC:
 				return static_cast<PxU32>(sizeof(RigidPayload));
+			case PxwHandleKind::eRIGID_KINEMATIC:
+				return static_cast<PxU32>(sizeof(KinematicPayload));
 			case PxwHandleKind::eVEHICLE:
 				return static_cast<PxU32>(sizeof(VehiclePayload)) +
 					PxwVehicleSnapshotSize(static_cast<PxwVehicleDriveMode::Enum>(e.driveMode), e.nbWheels);
@@ -951,6 +959,23 @@ namespace pxw
 				}
 				dynamic->setWakeCounter(kNeverSleepWakeCounter);
 			}
+		}
+
+		bool CaptureKinematic(const PxwWorldEntry& entry, KinematicPayload& payload)
+		{
+			std::memset(&payload, 0, sizeof(payload));
+			CaptureRigid(entry, payload.body);
+			if (payload.body.flags & StateFlag::eDISABLED) return true;
+			auto* body = AsRigidActor(entry)->is<PxRigidDynamic>();
+			return body && PxCaptureKinematicRollbackState(*body, payload.state);
+		}
+
+		bool RestoreKinematic(PxwWorldEntry& entry, const KinematicPayload& payload)
+		{
+			RestoreRigid(entry, payload.body);
+			if (payload.body.flags & StateFlag::eDISABLED) return true;
+			auto* body = AsRigidActor(entry)->is<PxRigidDynamic>();
+			return body && PxRestoreKinematicRollbackState(*body, payload.state);
 		}
 
 		void CaptureArticulation(const PxwWorldEntry& entry, ArticulationPayload& header, PxReal* joints)
@@ -2286,6 +2311,10 @@ PxU32 PxwWorldCaptureState(PxwWorld* world, void* dst, PxU32 capacity, PxU64* ou
 			void* blob = cursor + sizeof(VehiclePayload);
 			CaptureVehicle(entry, *payload, blob);
 		}
+		else if (entry.kind == PxwHandleKind::eRIGID_KINEMATIC)
+		{
+			if (!CaptureKinematic(entry, *reinterpret_cast<KinematicPayload*>(cursor))) return 0;
+		}
 		else
 		{
 			RigidPayload* payload = reinterpret_cast<RigidPayload*>(cursor);
@@ -2380,6 +2409,8 @@ PxI32 PxwWorldRestoreState(PxwWorld* world, const void* src, PxU32 size)
 			continue;
 		}
 
+		if (entryHeader->payloadBytes != PayloadSize(entry)) return PxwResult::eBAD_FORMAT;
+
 		// Parked state is applied before the rest, not after: how much of an entry can be
 		// restored depends on whether it is parked, so it has to match the snapshot first.
 		// With it applied afterwards, rewinding past a despawn left the respawned body on
@@ -2398,6 +2429,12 @@ PxI32 PxwWorldRestoreState(PxwWorld* world, const void* src, PxU32 size)
 			const void* blob = cursor + sizeof(VehiclePayload);
 			ApplyEnabled(entry, (payload->chassis.flags & StateFlag::eDISABLED) == 0);
 			RestoreVehicle(entry, *payload, blob);
+		}
+		else if (entry.kind == PxwHandleKind::eRIGID_KINEMATIC)
+		{
+			const auto& payload = *reinterpret_cast<const KinematicPayload*>(cursor);
+			ApplyEnabled(entry, (payload.body.flags & StateFlag::eDISABLED) == 0);
+			if (!RestoreKinematic(entry, payload)) return PxwResult::eBAD_FORMAT;
 		}
 		else
 		{
@@ -2473,9 +2510,18 @@ PxU32 PxwWorldHashPerEntry(PxwWorld* world, PxwEntryHash* dst, PxU32 capacity)
 		}
 		else
 		{
-			RigidPayload payload;
-			CaptureRigid(entry, payload);
-			hash = FnvAccumulate(hash, &payload, sizeof(payload));
+			KinematicPayload payload;
+			if (entry.kind == PxwHandleKind::eRIGID_KINEMATIC)
+			{
+				if (!CaptureKinematic(entry, payload)) return 0;
+				hash = FnvAccumulate(hash, &payload, sizeof(payload));
+			}
+			else
+			{
+				RigidPayload rigidPayload;
+				CaptureRigid(entry, rigidPayload);
+				hash = FnvAccumulate(hash, &rigidPayload, sizeof(rigidPayload));
+			}
 		}
 
 		dst[count].stableId = entry.stableId;

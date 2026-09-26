@@ -405,6 +405,8 @@ if(BUILD_TESTS)
 
     # Per-link articulation contact reporting: accumulation window semantics.
     pxw_add_plugin_test(PxwArticulationContactTests tests/PxwArticulationContactTests.cpp)
+    pxw_add_plugin_test(PxwReadbackTests tests/PxwReadbackTests.cpp)
+    pxw_add_plugin_test(PxwArticulationInteractionTests tests/PxwArticulationInteractionTests.cpp)
 
     # Investigates the actor-pose round trip in PhysX itself. Links only PhysX, no
     # plugin sources, so nothing in the wrapper can influence the measurement.
@@ -462,6 +464,26 @@ if(BUILD_TESTS)
     pxw_depends_on_physx(PxwOffsetShapeRepro)
 
     enable_testing()
+    add_test(NAME PxwReadbackTests COMMAND PxwReadbackTests)
+    add_test(NAME PxwArticulationInteractionTests COMMAND PxwArticulationInteractionTests)
+    add_test(NAME PxwArticulationInteractionEqualLead COMMAND PxwArticulationInteractionTests --lead-a 6 --lead-b 6)
+    add_test(NAME PxwArticulationInteractionUnequalLead COMMAND PxwArticulationInteractionTests --lead-b 8)
+    add_test(NAME PxwArticulationInteractionPredictionCorrection COMMAND PxwArticulationInteractionTests --lead-a 6 --lead-b 6 --wrong-prediction)
+    add_test(NAME PxwArticulationInteractionFloating COMMAND PxwArticulationInteractionTests --floating --lead-a 6 --lead-b 6 --wrong-prediction)
+    add_test(NAME PxwArticulationInteractionNoCollision COMMAND PxwArticulationInteractionTests --floating --lead-a 6 --lead-b 6 --wrong-prediction --no-collision)
+    # Regression: TGS used contact-creation order after different speculative histories.
+    add_test(NAME PxwArticulationInteractionTgsUnequalLead COMMAND PxwArticulationInteractionTests --tgs --floating --lead-b 8)
+    add_test(NAME PxwArticulationInteractionTgsCorrection COMMAND PxwArticulationInteractionTests --tgs --floating --lead-a 6 --lead-b 6 --wrong-prediction)
+    add_test(NAME PxwArticulationInteractionTgsUnequalLeadPcm COMMAND PxwArticulationInteractionTests --tgs --pcm --floating --lead-b 8)
+    add_test(NAME PxwArticulationInteractionTgsCorrectionPcm COMMAND PxwArticulationInteractionTests --tgs --pcm --floating --lead-a 6 --lead-b 6 --wrong-prediction)
+    add_test(NAME PxwArticulationInteractionTgs120Hz COMMAND PxwArticulationInteractionTests --tgs --floating --lead-a 6 --lead-b 6 --wrong-prediction --hz 120)
+    add_test(NAME PxwHumanoidInteractionBaseline COMMAND PxwArticulationInteractionTests --humanoid --tgs --hz 120)
+    add_test(NAME PxwHumanoidInteractionPrediction COMMAND PxwArticulationInteractionTests --humanoid --tgs --hz 120 --lead-a 6 --lead-b 6 --wrong-prediction)
+    add_test(NAME PxwHumanoidInteractionTgsFriction COMMAND PxwArticulationInteractionTests --humanoid --tgs --hz 120 --lead-a 6 --lead-b 6 --wrong-prediction --friction 0.5)
+    add_test(NAME PxwHumanoidInteractionPgsFriction COMMAND PxwArticulationInteractionTests --humanoid --hz 120 --lead-a 6 --lead-b 6 --wrong-prediction --friction 0.5 --frames 600)
+    add_test(NAME PxwHumanoidInteractionTgsPcm COMMAND PxwArticulationInteractionTests --humanoid --tgs --pcm --hz 120 --lead-a 6 --lead-b 6 --wrong-prediction --friction 0.5)
+    add_test(NAME PxwHumanoidInteractionUnequalLead COMMAND PxwArticulationInteractionTests --humanoid --tgs --hz 120 --lead-b 8)
+    add_test(NAME PxwArticulationContactTests COMMAND PxwArticulationContactTests)
     add_test(NAME PxwUndpwrTests COMMAND PxwUndpwrTests)
     add_test(NAME PxwPoseRoundTripTests COMMAND PxwPoseRoundTripTests)
     add_test(NAME PxwRollbackRepro COMMAND PxwRollbackRepro)

@@ -31,6 +31,16 @@ ParentDirectory/
 
 ## Build
 
+Native interaction coverage and the TGS rollback contact-order fix are documented in
+[the two-articulation reproduction](tests/ARTICULATION_INTERACTION_REPRO.md).
+The [SMPL humanoid follow-up](tests/HUMANOID_INTERACTION_REPRO.md) adds 24-link interaction
+coverage and fixes history-dependent constraint partitioning in TGS and PGS.
+
+The TD-1 changes require the accompanying local PhysX changes in `PxRigidDynamic.h` and
+`NpRigidDynamic.cpp` for CPU kinematic rollback. Use `BUILD_PHYSX_FIRST=ON` (default) and
+deploy all matching runtime DLLs. Snapshot format is version 4; discard version 3 snapshots
+and upgrade deterministic peers together. The verified TD-1 delivery uses `USE_GPU=OFF`.
+
 Note that `CMAKE_BUILD_TYPE` determines the PhysX libs used for both Release and Debug builds after the project is made.
 
 ### CPU-only build (default)
