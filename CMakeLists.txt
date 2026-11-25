@@ -313,19 +313,12 @@ OPTION(DEPLOY_TO_UNITY "Copy build output into the Unity package Plugins folder.
 if(DEPLOY_TO_UNITY AND EXISTS "${UNITY_PLUGIN_DIR}")
     message(STATUS "Deploying build output to ${UNITY_PLUGIN_DIR}")
 
-    add_custom_command(TARGET PhysXUnity POST_BUILD
-        COMMAND ${CMAKE_COMMAND} -E copy_if_different
-            $<TARGET_FILE:PhysXUnity> "${UNITY_PLUGIN_DIR}"
-        COMMENT "Copying PhysXUnity into the Unity package"
-    )
-
     # The PhysX runtime libraries have to sit next to the wrapper or Unity cannot
     # load it. They are only shipped as shared libraries on Windows.
-    #
-    # The existence test is deliberately at build time rather than configure
-    # time: PhysXRuntime may have produced the DLL moments ago, and a configure
-    # time test would have decided it was absent and silently left Unity running
-    # against whatever was already deployed.
+    set(PXW_DEPLOY_COMMANDS
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different
+            $<TARGET_FILE:PhysXUnity> "${UNITY_PLUGIN_DIR}"
+    )
     if(CMAKE_SYSTEM_NAME STREQUAL "Windows")
         set(PHYSX_RUNTIME_DLLS
             PhysX_64.dll
@@ -339,12 +332,28 @@ if(DEPLOY_TO_UNITY AND EXISTS "${UNITY_PLUGIN_DIR}")
         endif()
 
         foreach(dll ${PHYSX_RUNTIME_DLLS})
-            add_custom_command(TARGET PhysXUnity POST_BUILD
+            list(APPEND PXW_DEPLOY_COMMANDS
                 COMMAND ${CMAKE_COMMAND} -E copy_if_different
                     "${PHYSX_BIN_DIR}/${dll}" "${UNITY_PLUGIN_DIR}"
             )
         endforeach()
     endif()
+
+    # A target of its own rather than POST_BUILD commands on PhysXUnity. A post-build
+    # step only runs when the wrapper relinks, so a change to the patched PhysX alone
+    # rebuilt PhysX_64.dll but left Unity loading the old one beside an up-to-date
+    # wrapper. This runs on every build, after PhysXUnity (and through it the PhysX
+    # rebuild), and copy_if_different keeps it cheap when nothing changed.
+    #
+    # The DLLs are not checked for at configure time: PhysXRuntime may produce them
+    # during this very build, and a configure time test would have decided they were
+    # absent and silently left Unity running against whatever was already deployed.
+    add_custom_target(DeployToUnity ALL
+        ${PXW_DEPLOY_COMMANDS}
+        COMMENT "Copying PhysXUnity and the PhysX runtime into ${UNITY_PLUGIN_DIR}"
+        VERBATIM
+    )
+    add_dependencies(DeployToUnity PhysXUnity)
 elseif(DEPLOY_TO_UNITY)
     message(WARNING "DEPLOY_TO_UNITY is on but ${UNITY_PLUGIN_DIR} does not exist; skipping deployment.")
 endif()
