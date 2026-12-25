@@ -23,7 +23,9 @@ namespace pxw
 		// v3 adds the vehicle integrator payload (wheels + drivetrain) alongside the
 		// chassis rigid body a vehicle already carried.
 		// v4 adds pending kinematic targets and movement/sleep phase. v3 is rejected.
-		const PxU32 kStateVersion = 4u;
+		// v7 adds Vehicle2's chassis cache to the vehicle payload. v5 and v6 were used by
+		// builds that were never committed, so those numbers are skipped.
+		const PxU32 kStateVersion = 7u;
 
 		const PxU64 kFnvOffsetBasis = 0xcbf29ce484222325ULL;
 		const PxU64 kFnvPrime = 0x100000001b3ULL;
@@ -228,6 +230,30 @@ namespace pxw
 		}
 	};
 
+	// Position of a shape in its actor's attach order, which peers that build the same
+	// actor share. Pointers and PhysX's internal shape IDs differ between them.
+	inline PxU32 ShapeIndex(const PxRigidActor& actor, const PxShape* shape)
+	{
+		const PxU32 count = actor.getNbShapes();
+		for (PxU32 i = 0; i < count; ++i)
+		{
+			PxShape* candidate = NULL;
+			if (actor.getShapes(&candidate, 1, i) == 1 && candidate == shape)
+			{
+				return i;
+			}
+		}
+		return 0xFFFFFFFFu;
+	}
+
+	// An arbitrary total order on positions, to break ties the same way on every peer.
+	inline bool VecLess(const PxVec3& a, const PxVec3& b)
+	{
+		if (a.x != b.x) { return a.x < b.x; }
+		if (a.y != b.y) { return a.y < b.y; }
+		return a.z < b.z;
+	}
+
 	// Collects the contact and trigger events a step produces. It only stores what PhysX
 	// reported, keyed by actor pointer; resolution to stable IDs and the deterministic
 	// ordering happen at drain time, because the raw report order follows PhysX's internal
@@ -243,6 +269,13 @@ namespace pxw
 			PxVec3 point;    // representative world-space point
 			PxVec3 normal;   // as PhysX reports it: from actor1 toward actor0
 			PxReal impulse;  // total normal impulse over the pair's points
+
+			// For the link-resolving drain. Read while PhysX guarantees the shapes exist.
+			PxU32 shape0;        // index of the shape on actor0, in attach order
+			PxU32 shape1;
+			PxVec3 deepPoint;    // the point with the least separation, and its normal
+			PxVec3 deepNormal;
+			PxReal separation;
 		};
 		struct RawTrigger
 		{
@@ -262,6 +295,12 @@ namespace pxw
 
 		void onContact(const PxContactPairHeader& header, const PxContactPair* pairs, PxU32 count) override
 		{
+			// A released actor leaves a header pointer that must not be dereferenced.
+			if (header.flags & (PxContactPairHeaderFlag::eREMOVED_ACTOR_0 | PxContactPairHeaderFlag::eREMOVED_ACTOR_1))
+			{
+				return;
+			}
+
 			for (PxU32 i = 0; i < count; ++i)
 			{
 				const PxContactPair& pair = pairs[i];
@@ -282,6 +321,11 @@ namespace pxw
 				rc.point = PxVec3(0.0f);
 				rc.normal = PxVec3(0.0f);
 				rc.impulse = 0.0f;
+				rc.shape0 = ShapeIndex(*rc.actor0, pair.shapes[0]);
+				rc.shape1 = ShapeIndex(*rc.actor1, pair.shapes[1]);
+				rc.deepPoint = PxVec3(0.0f);
+				rc.deepNormal = PxVec3(0.0f);
+				rc.separation = 0.0f;
 
 				PxContactPairPoint points[64];
 				const PxU32 n = pair.extractContacts(points, 64);
@@ -290,13 +334,23 @@ namespace pxw
 					rc.point = points[0].position;
 					rc.normal = points[0].normal;
 					PxReal imp = 0.0f;
+					PxU32 deepest = 0;
 					for (PxU32 p = 0; p < n; ++p)
 					{
+						if (points[p].separation < points[deepest].separation ||
+							(points[p].separation == points[deepest].separation &&
+							 VecLess(points[p].position, points[deepest].position)))
+						{
+							deepest = p;
+						}
 						// impulse is stored as normal * scalar, so the projection onto the
 						// unit normal recovers the scalar normal impulse.
 						imp += points[p].impulse.dot(points[p].normal);
 					}
 					rc.impulse = imp;
+					rc.deepPoint = points[deepest].position;
+					rc.deepNormal = points[deepest].normal;
+					rc.separation = points[deepest].separation;
 				}
 				contacts.push_back(rc);
 			}
@@ -344,6 +398,7 @@ namespace pxw
 		// Reused resolve-and-sort buffers for the contact and trigger drains, so a drain
 		// does not allocate on every step.
 		std::vector<PxwContactEvent> contactScratch;
+		std::vector<PxwLinkContactEvent> linkContactScratch;
 		std::vector<PxwTriggerEvent> triggerScratch;
 
 		// Framework sleep parameters. Thresholds are stored squared, to compare
@@ -367,6 +422,16 @@ namespace pxw
 			PxU32 kind;
 		};
 		std::vector<ActorLookup> actorLookup;
+
+		// The same index for articulations, which actorLookup leaves out: PhysX reports
+		// their links, not the articulation that was registered. Only the calls that
+		// return a link index use it, so the others keep ignoring articulations.
+		struct ArticulationLookup
+		{
+			PxArticulationReducedCoordinate* articulation;
+			PxU32 stableId;
+		};
+		std::vector<ArticulationLookup> articulationLookup;
 
 		PxwWorld()
 			: scene(NULL), simulating(false), savedFpu(0u),
@@ -397,6 +462,32 @@ namespace pxw
 				return true;
 			}
 			return false;
+		}
+
+		// ResolveActor, plus any link of a registered articulation.
+		bool ResolveBody(PxRigidActor* actor, PxU32& stableId, PxU32& kind, PxU32& link) const
+		{
+			link = kPxwNoLink;
+			PxArticulationLink* articulationLink = actor->is<PxArticulationLink>();
+			if (articulationLink == NULL)
+			{
+				return ResolveActor(actor, stableId, kind);
+			}
+			const PxArticulationReducedCoordinate* articulation = &articulationLink->getArticulation();
+			const std::vector<ArticulationLookup>::const_iterator found = std::lower_bound(
+				articulationLookup.begin(), articulationLookup.end(), articulation,
+				[](const ArticulationLookup& record, const PxArticulationReducedCoordinate* key)
+				{
+					return record.articulation < key;
+				});
+			if (found == articulationLookup.end() || found->articulation != articulation)
+			{
+				return false;
+			}
+			stableId = found->stableId;
+			kind = PxwHandleKind::eARTICULATION;
+			link = articulationLink->getLinkIndex();
+			return true;
 		}
 
 		// Index of stableId, or -1. Entries are sorted so this is a binary search.
@@ -497,11 +588,20 @@ namespace pxw
 		void RebuildActorLookup(PxwWorld& world)
 		{
 			world.actorLookup.clear();
+			world.articulationLookup.clear();
 			for (size_t i = 0; i < world.entries.size(); ++i)
 			{
 				const PxwWorldEntry& e = world.entries[i];
 				if (!e.inScene)
 				{
+					continue;
+				}
+				if (PxArticulationReducedCoordinate* articulation = AsArticulation(e))
+				{
+					PxwWorld::ArticulationLookup record;
+					record.articulation = articulation;
+					record.stableId = e.stableId;
+					world.articulationLookup.push_back(record);
 					continue;
 				}
 				PxRigidActor* actor = AsRigidActor(e);
@@ -520,6 +620,11 @@ namespace pxw
 				[](const PxwWorld::ActorLookup& a, const PxwWorld::ActorLookup& b)
 				{
 					return a.actor < b.actor;
+				});
+			std::sort(world.articulationLookup.begin(), world.articulationLookup.end(),
+				[](const PxwWorld::ArticulationLookup& a, const PxwWorld::ArticulationLookup& b)
+				{
+					return a.articulation < b.articulation;
 				});
 		}
 
@@ -3576,6 +3681,73 @@ PxU32 PxwWorldSweep(PxwWorld* world, PxU32 shape, const PxVec3* origin, const Px
 	return EmitSortedLineHits(*world, buffer.touches, buffer.nbTouches, filterMask, hits, capacity);
 }
 
+PxU32 PxwWorldSweepLinks(PxwWorld* world, PxU32 shape, const PxVec3* origin, const PxVec3* halfExtents, PxReal radius,
+	const PxQuat* rotation, const PxVec3* direction, PxReal maxDistance,
+	PxU32 filterMask, PxU32 ignoreId, PxwLinkSweepHit* hits, PxU32 capacity)
+{
+	if (world == NULL || world->scene == NULL || origin == NULL || direction == NULL ||
+		hits == NULL || capacity == 0u || maxDistance <= 0.0f)
+	{
+		return 0;
+	}
+
+	const PxVec3 extents = halfExtents != NULL ? *halfExtents : PxVec3(0.0f);
+	PxSphereGeometry sphere(1.0f);
+	PxBoxGeometry box(1.0f, 1.0f, 1.0f);
+	PxCapsuleGeometry capsule(1.0f, 1.0f);
+	PxGeometry* geometry = NULL;
+	if (!BuildQueryGeometry(shape, extents, radius, sphere, box, capsule, &geometry))
+	{
+		return 0;
+	}
+
+	PxVec3 unitDir = *direction;
+	const PxReal length = unitDir.magnitude();
+	if (length <= 0.0f)
+	{
+		return 0;
+	}
+	unitDir /= length;
+
+	const PxQuat q = rotation != NULL ? *rotation : PxQuat(PxIdentity);
+	PxSweepHit touches[kMaxQueryTouches];
+	PxSweepBuffer buffer(touches, kMaxQueryTouches);
+	// eMTD gives a shape that already overlaps the start pose a usable point and normal.
+	const PxHitFlags hitFlags = PxHitFlag::ePOSITION | PxHitFlag::eNORMAL | PxHitFlag::eMTD;
+	const PxQueryFilterData filterData(PxQueryFlags(PxQueryFlag::eSTATIC | PxQueryFlag::eDYNAMIC | PxQueryFlag::eNO_BLOCK));
+
+	world->scene->sweep(*geometry, PxTransform(*origin, q), unitDir, maxDistance, buffer, hitFlags, filterData);
+
+	std::vector<PxwLinkSweepHit> resolved;
+	resolved.reserve(buffer.nbTouches);
+	for (PxU32 i = 0; i < buffer.nbTouches; ++i)
+	{
+		const PxSweepHit& t = buffer.touches[i];
+		PxwLinkSweepHit h;
+		if (t.actor == NULL || !world->ResolveBody(t.actor, h.stableId, h.kind, h.link)) { continue; }
+		if (!PassesFilter(filterMask, h.kind) || (ignoreId != 0u && h.stableId == ignoreId)) { continue; }
+		h.shape = ShapeIndex(*t.actor, t.shape);
+		h.point = t.position;
+		h.normal = t.normal;
+		h.distance = t.distance;
+		resolved.push_back(h);
+	}
+
+	std::sort(resolved.begin(), resolved.end(),
+		[](const PxwLinkSweepHit& a, const PxwLinkSweepHit& b)
+		{
+			if (a.distance != b.distance) { return a.distance < b.distance; }
+			if (a.stableId != b.stableId) { return a.stableId < b.stableId; }
+			if (a.link != b.link) { return a.link < b.link; }
+			if (a.shape != b.shape) { return a.shape < b.shape; }
+			return VecLess(a.point, b.point);
+		});
+
+	const PxU32 count = PxMin(capacity, static_cast<PxU32>(resolved.size()));
+	std::copy(resolved.begin(), resolved.begin() + count, hits);
+	return count;
+}
+
 // --------------------------------------------------------- contact draining ----
 
 namespace
@@ -3584,6 +3756,17 @@ namespace
 	{
 		if (x.idA != y.idA) { return x.idA < y.idA; }
 		return x.idB < y.idB;
+	}
+
+	bool LinkContactEventLess(const PxwLinkContactEvent& x, const PxwLinkContactEvent& y)
+	{
+		if (x.idA != y.idA) { return x.idA < y.idA; }
+		if (x.idB != y.idB) { return x.idB < y.idB; }
+		if (x.linkA != y.linkA) { return x.linkA < y.linkA; }
+		if (x.linkB != y.linkB) { return x.linkB < y.linkB; }
+		if (x.shapeA != y.shapeA) { return x.shapeA < y.shapeA; }
+		if (x.shapeB != y.shapeB) { return x.shapeB < y.shapeB; }
+		return VecLess(x.point, y.point);
 	}
 
 	bool TriggerEventLess(const PxwTriggerEvent& x, const PxwTriggerEvent& y)
@@ -3640,6 +3823,49 @@ PxU32 PxwWorldDrainContacts(PxwWorld* world, PxwContactEvent* dst, PxU32 capacit
 	{
 		dst[i] = out[i];
 	}
+	return n;
+}
+
+PxU32 PxwWorldDrainLinkContacts(PxwWorld* world, PxwLinkContactEvent* dst, PxU32 capacity)
+{
+	if (world == NULL || dst == NULL || capacity == 0)
+	{
+		return 0;
+	}
+
+	std::vector<PxwLinkContactEvent>& out = world->linkContactScratch;
+	out.clear();
+	out.reserve(world->events.contacts.size());
+
+	for (size_t i = 0; i < world->events.contacts.size(); ++i)
+	{
+		const WorldEventCallback::RawContact& rc = world->events.contacts[i];
+		PxU32 id0 = 0, id1 = 0, kind = 0, link0 = 0, link1 = 0;
+		if (rc.actor0 == NULL || rc.actor1 == NULL) { continue; }
+		if (!world->ResolveBody(rc.actor0, id0, kind, link0)) { continue; }
+		if (!world->ResolveBody(rc.actor1, id1, kind, link1)) { continue; }
+		if (id0 == id1) { continue; }
+
+		// PhysX orients the normal from actor1 toward actor0; see PxwWorldDrainContacts.
+		const bool actor0IsA = id0 < id1;
+		PxwLinkContactEvent ev;
+		ev.idA = actor0IsA ? id0 : id1;
+		ev.idB = actor0IsA ? id1 : id0;
+		ev.linkA = actor0IsA ? link0 : link1;
+		ev.linkB = actor0IsA ? link1 : link0;
+		ev.shapeA = actor0IsA ? rc.shape0 : rc.shape1;
+		ev.shapeB = actor0IsA ? rc.shape1 : rc.shape0;
+		ev.point = rc.deepPoint;
+		ev.normal = actor0IsA ? -rc.deepNormal : rc.deepNormal;
+		ev.separation = rc.separation;
+		ev.impulse = rc.impulse;
+		out.push_back(ev);
+	}
+
+	std::sort(out.begin(), out.end(), LinkContactEventLess);
+
+	const PxU32 n = PxMin(capacity, static_cast<PxU32>(out.size()));
+	std::copy(out.begin(), out.begin() + n, dst);
 	return n;
 }
 

@@ -3340,6 +3340,244 @@ namespace
 	}
 
 	// Runs the articulation set under one solver.
+	// Two jointed fighters over a ground plane. Fighter 10's last link carries a second
+	// shape, a blade, so a contact has to name the link and the shape to be useful.
+	struct LimbContactWorld
+	{
+		static const PxU32 kGround = 1u, kFighterA = 10u, kFighterB = 11u;
+		static const int kLinks = 4;
+
+		PxwWorld* world;
+		PxArticulationReducedCoordinate* fighters[2];
+		std::vector<PxArticulationLink*> links[2];
+
+		LimbContactWorld() : world(NULL) { fighters[0] = fighters[1] = NULL; }
+
+		void BuildFighter(int slot, const PxVec3& root, PxReal direction, PxMaterial& material)
+		{
+			PxPhysics* physics = GetGlobalPhysXWrapper().GetPhysics();
+			PxArticulationReducedCoordinate* art = physics->createArticulationReducedCoordinate();
+			art->setSolverIterationCounts(8, 2);
+			PxArticulationLink* parent = NULL;
+			for (int i = 0; i < kLinks; ++i)
+			{
+				PxArticulationLink* link = art->createLink(parent,
+					PxTransform(root + PxVec3(direction * 0.5f * static_cast<PxReal>(i), 0.0f, 0.0f)));
+				PxShape* shape = physics->createShape(PxBoxGeometry(0.2f, 0.1f, 0.1f), material, true);
+				link->attachShape(*shape);
+				shape->release();
+				if (slot == 0 && i == kLinks - 1)
+				{
+					PxShape* blade = physics->createShape(PxBoxGeometry(0.4f, 0.04f, 0.02f), material, true);
+					blade->setLocalPose(PxTransform(PxVec3(direction * 0.6f, 0.0f, 0.0f)));
+					link->attachShape(*blade);
+					blade->release();
+				}
+				PxRigidBodyExt::updateMassAndInertia(*link, 200.0f);
+				if (parent != NULL)
+				{
+					PxArticulationJointReducedCoordinate* joint = link->getInboundJoint();
+					joint->setJointType(PxArticulationJointType::eREVOLUTE);
+					joint->setParentPose(PxTransform(PxVec3(direction * 0.25f, 0.0f, 0.0f)));
+					joint->setChildPose(PxTransform(PxVec3(direction * -0.25f, 0.0f, 0.0f)));
+					joint->setMotion(PxArticulationAxis::eSWING2, PxArticulationMotion::eFREE);
+				}
+				links[slot].push_back(link);
+				parent = link;
+			}
+			fighters[slot] = art;
+		}
+
+		void Build(bool reversed, PxReal bladeGap)
+		{
+			PxwSceneDesc desc = MakeDeterministicSceneDesc();
+			world = PxwWorldCreate(&desc);
+			PxwWorldSetSleepParams(world, 0.0f, 0.0f, 0u);
+			PxPhysics* physics = GetGlobalPhysXWrapper().GetPhysics();
+			PxMaterial* material = physics->createMaterial(0.6f, 0.5f, 0.1f);
+
+			PxShape* shape = physics->createShape(PxBoxGeometry(50.0f, 1.0f, 50.0f), *material, true);
+			PxRigidStatic* ground = physics->createRigidStatic(PxTransform(PxVec3(0.0f, -1.0f, 0.0f)));
+			ground->attachShape(*shape);
+			shape->release();
+
+			// A lies along +x: its last link spans x = 1.3 to 1.7 and the blade 1.7 to 2.5.
+			// B lies along -x just above: link 2 spans 2.1 to 2.5 and link 3 spans 1.6 to 2.0,
+			// so the blade is under both and A's last link is under B's.
+			for (int i = 0; i < 2; ++i)
+			{
+				if ((i == 0) != reversed) { BuildFighter(0, PxVec3(0.0f, 0.5f, 0.0f), 1.0f, *material); }
+				else { BuildFighter(1, PxVec3(3.3f, 0.5f + 0.14f + bladeGap, 0.0f), -1.0f, *material); }
+			}
+			material->release();
+
+			if (reversed)
+			{
+				PxwWorldRegister(world, kFighterB, fighters[1], PxwHandleKind::eARTICULATION);
+				PxwWorldRegister(world, kFighterA, fighters[0], PxwHandleKind::eARTICULATION);
+				PxwWorldRegister(world, kGround, ground, PxwHandleKind::eRIGID_STATIC);
+			}
+			else
+			{
+				PxwWorldRegister(world, kGround, ground, PxwHandleKind::eRIGID_STATIC);
+				PxwWorldRegister(world, kFighterA, fighters[0], PxwHandleKind::eARTICULATION);
+				PxwWorldRegister(world, kFighterB, fighters[1], PxwHandleKind::eARTICULATION);
+			}
+			PxwWorldCommitPending(world);
+		}
+
+		void Destroy() { PxwWorldDestroy(world); world = NULL; }
+
+		std::vector<PxU8> Capture()
+		{
+			std::vector<PxU8> buffer(PxwWorldStateSize(world));
+			PxU64 hash = 0;
+			buffer.resize(PxwWorldCaptureState(world, buffer.data(), static_cast<PxU32>(buffer.size()), &hash));
+			return buffer;
+		}
+
+		// One tick as the rollback engine runs it: restore, act, step.
+		std::vector<PxU8> Tick(const std::vector<PxU8>& from, int tick)
+		{
+			PxwWorldRestoreState(world, from.data(), static_cast<PxU32>(from.size()));
+			// Chase a different limb of the other fighter every 20 ticks, so they keep
+			// colliding instead of drifting apart.
+			for (int i = 0; i < 2; ++i)
+			{
+				const PxVec3 to = links[1 - i][(tick / 20 + i) % kLinks]->getGlobalPose().p - links[i].back()->getGlobalPose().p;
+				links[i].back()->addForce(to * 40.0f + PxVec3(0.0f, 10.0f, 0.0f), PxForceMode::eACCELERATION);
+			}
+			PxwWorldStep(world, kDt);
+			return Capture();
+		}
+
+		std::vector<PxwLinkContactEvent> Drain()
+		{
+			std::vector<PxwLinkContactEvent> events(256);
+			events.resize(PxwWorldDrainLinkContacts(world, events.data(), 256));
+			return events;
+		}
+	};
+
+	// A hit must name the fighter, the limb and the shape, not just the pair of bodies.
+	void TestLinkContactsNameTheLimb()
+	{
+		std::printf("TestLinkContactsNameTheLimb [%s]\n", SolverName());
+		Check(sizeof(PxwLinkContactEvent) == 56 && sizeof(PxwLinkSweepHit) == 44,
+			"the link event and sweep structs have the sizes the managed side expects");
+
+		LimbContactWorld w;
+		w.Build(false, -0.005f);
+
+		// Before anything moves: sweep the blade's own box up from below B's link 2.
+		const PxVec3 origin(2.3f, 0.2f, 0.0f), half(0.1f, 0.04f, 0.02f), up(0.0f, 1.0f, 0.0f);
+		PxwLinkSweepHit hits[16];
+		PxU32 n = PxwWorldSweepLinks(w.world, 1u, &origin, &half, 0.0f, NULL, &up, 1.0f, 0u, 0u, hits, 16);
+		Check(n == 2 && hits[0].stableId == LimbContactWorld::kFighterA && hits[0].link == 3u && hits[0].shape == 1u,
+			"a sweep reaches A's blade first and names its link and shape");
+		Check(n == 2 && hits[1].stableId == LimbContactWorld::kFighterB && hits[1].link == 2u && hits[1].shape == 0u,
+			"the same sweep then names B's link");
+		n = PxwWorldSweepLinks(w.world, 1u, &origin, &half, 0.0f, NULL, &up, 1.0f, 0u, LimbContactWorld::kFighterA, hits, 16);
+		Check(n == 1 && hits[0].stableId == LimbContactWorld::kFighterB && PxAbs(hits[0].distance - 0.295f) < 0.002f,
+			"ignoreId skips the weapon's owner and the distance is right");
+		const PxVec3 inside(2.3f, 0.56f, 0.0f);
+		n = PxwWorldSweepLinks(w.world, 1u, &inside, &half, 0.0f, NULL, &up, 0.01f, 0u, LimbContactWorld::kFighterA, hits, 16);
+		Check(n == 1 && hits[0].link == 2u && hits[0].distance <= 0.0f && hits[0].normal.y < -0.9f && hits[0].point.isFinite(),
+			"a sweep that starts overlapping still reports the limb, with a usable normal");
+
+		PxwWorldStep(w.world, kDt);
+		const std::vector<PxwLinkContactEvent> events = w.Drain();
+		// linkA, linkB, shapeA, shapeB, in the order the drain must return them.
+		const PxU32 expected[3][4] = { { 3u, 2u, 1u, 0u }, { 3u, 3u, 0u, 0u }, { 3u, 3u, 1u, 0u } };
+		bool exact = events.size() == 3;
+		bool geometry = true;
+		for (size_t i = 0; i < events.size() && exact; ++i)
+		{
+			const PxwLinkContactEvent& e = events[i];
+			exact = e.idA == LimbContactWorld::kFighterA && e.idB == LimbContactWorld::kFighterB &&
+				e.linkA == expected[i][0] && e.linkB == expected[i][1] &&
+				e.shapeA == expected[i][2] && e.shapeB == expected[i][3];
+			geometry = geometry && e.separation < 0.0f && e.point.y > 0.5f && e.point.y < 0.62f;
+		}
+		Check(exact, "each contact names both fighters, links and shapes, in sorted order");
+		Check(exact && geometry && events[0].normal.y > 0.9f && events[0].point.x > 2.05f && events[0].point.x < 2.55f,
+			"the blade's contact lies on the limb it hit, with the normal from A toward B");
+		PxwContactEvent legacy[16];
+		Check(PxwWorldDrainContacts(w.world, legacy, 16) == 0, "PxwWorldDrainContacts still reports registered actors only");
+		w.Destroy();
+	}
+
+	// The property damage will depend on: two peers that built the world in opposite
+	// orders, one of which keeps rewinding, see byte-identical contact lists every tick.
+	void TestLinkContactsReplay()
+	{
+		std::printf("TestLinkContactsReplay [%s]\n", SolverName());
+		const int ticks = 600, history = 16;
+		LimbContactWorld oracle, peer;
+		oracle.Build(false, 0.05f);
+		peer.Build(true, 0.05f);
+
+		std::vector<PxU8> state = oracle.Capture();
+		std::vector<std::vector<PxU8> > past(history);
+		past[0] = peer.Capture();
+
+		int stateDiff = -1, eventDiff = -1, limbTicks = 0;
+		size_t total = 0, most = 0;
+		bool ordered = true, selfHit = false, truncates = true;
+		for (int tick = 1; tick <= ticks; ++tick)
+		{
+			state = oracle.Tick(state, tick);
+			const std::vector<PxwLinkContactEvent> expected = oracle.Drain();
+
+			const int depth = PxMin(tick, 1 + tick % 9);
+			for (int t = tick - depth + 1; t <= tick; ++t)
+			{
+				past[t % history] = peer.Tick(past[(t - 1) % history], t);
+			}
+			const std::vector<PxwLinkContactEvent> actual = peer.Drain();
+
+			if (stateDiff < 0 && state != past[tick % history]) { stateDiff = tick; }
+			if (eventDiff < 0 && (expected.size() != actual.size() || (!expected.empty() &&
+				std::memcmp(expected.data(), actual.data(), expected.size() * sizeof(expected[0])) != 0))) { eventDiff = tick; }
+
+			bool limb = false;
+			for (size_t i = 0; i < expected.size(); ++i)
+			{
+				const PxwLinkContactEvent& e = expected[i];
+				limb = limb || (e.idA == LimbContactWorld::kFighterA && e.idB == LimbContactWorld::kFighterB);
+				selfHit = selfHit || e.idA == e.idB;
+				if (i > 0)
+				{
+					const PxwLinkContactEvent& p = expected[i - 1];
+					const PxU32 a[] = { p.idA, p.idB, p.linkA, p.linkB, p.shapeA, p.shapeB };
+					const PxU32 b[] = { e.idA, e.idB, e.linkA, e.linkB, e.shapeA, e.shapeB };
+					ordered = ordered && !std::lexicographical_compare(b, b + 6, a, a + 6);
+				}
+			}
+			if (expected.size() > 1)
+			{
+				PxwLinkContactEvent one;
+				truncates = truncates && PxwWorldDrainLinkContacts(oracle.world, &one, 1) == 1 &&
+					std::memcmp(&one, &expected[0], sizeof(one)) == 0;
+			}
+			limbTicks += limb ? 1 : 0;
+			total += expected.size();
+			most = PxMax(most, expected.size());
+		}
+		std::printf("        %u contacts over %d ticks, up to %u in one; fighters touching on %d ticks\n",
+			static_cast<PxU32>(total), ticks, static_cast<PxU32>(most), limbTicks);
+		Check(limbTicks > 30 && most > 3, "the scene really exercises limb contacts");
+		Check(ordered, "contacts are sorted by both IDs, both links, then both shapes");
+		Check(!selfHit, "contacts within one articulation are dropped");
+		Check(truncates, "capacity keeps the front of the sorted list");
+		if (stateDiff >= 0) { std::printf("            first state difference at tick %d\n", stateDiff); }
+		if (eventDiff >= 0) { std::printf("            first contact difference at tick %d\n", eventDiff); }
+		Check(stateDiff < 0, "the rewinding peer's state matches");
+		Check(eventDiff < 0, "the rewinding peer's contact list is byte-identical every tick");
+		oracle.Destroy();
+		peer.Destroy();
+	}
+
 	void RunArticulationTests(PxSolverType::Enum solver)
 	{
 		gSolverType = solver;
@@ -3351,6 +3589,8 @@ namespace
 		TestArticulationVariableDepthRollback(false, "free-swinging chain", 600);
 		TestArticulationVariableDepthRollback(true, "chain resting on ground", 600);
 		TestDrivenArticulationColdStepTransparency();
+		TestLinkContactsNameTheLimb();
+		TestLinkContactsReplay();
 
 		gSolverType = PxSolverType::eTGS;
 	}
@@ -4595,6 +4835,101 @@ namespace
 		PxwWorldDestroy(world);
 	}
 
+	// Vehicle2 keeps a copy of the chassis state (PxVehicleRigidBodyState), read from the
+	// actor at the start of each vehicle step. Before the step re-reads it, PxwVehicle::Step
+	// uses it to choose the substep count, and body telemetry reports it. If a restore does
+	// not put that copy back, both see the state from before the rewind, so a replay
+	// depends on how far the world was rewound. A substep policy that switches at a speed
+	// the vehicle keeps crossing exposes it in the simulation itself. (This fixture's
+	// vehicle settles and creeps at a few cm/s, so the threshold sits in that range.)
+	void TestVehicleChassisCacheSurvivesRollback(bool engine)
+	{
+		std::printf("TestVehicleChassisCacheSurvivesRollback [%s, %s]\n", DriveName(engine), SolverName());
+
+		PxwVehicleSceneContextDesc ctx;
+		ctx.physxActorUpdateMode = 0; // eAPPLY_VELOCITY
+		ctx.minActiveLongSlipDenominator = 0.1f;
+		ctx.minPassiveLongSlipDenominator = 4.0f;
+		ctx.minLatSlipDenominator = 1.0f;
+		ctx.lowSubstepCount = 1;
+		ctx.highSubstepCount = 4;
+		ctx.substepThresholdSpeed = 0.002f;
+
+		const int warmup = 20;
+		const int frames = 300;
+		const int historyDepth = 32;
+		VehicleWorld oracle, peer;
+		oracle.Build(engine, 1.0f, NULL, NULL, NULL, &ctx);
+		peer.Build(engine, 1.0f, NULL, NULL, NULL, &ctx);
+
+		std::vector<PxU8> expected = oracle.Capture();
+		std::vector<std::vector<PxU8> > history(historyDepth);
+		std::vector<PxReal> oracleSpeed(historyDepth, 0.0f);
+		history[0] = peer.Capture();
+		PxReal maxSpeed = 0.0f;
+		int belowTicks = 0, aboveTicks = 0;
+		bool restoresOk = true;
+
+		int tick = 1;
+		for (; tick <= warmup; ++tick)
+		{
+			restoresOk = oracle.Restore(expected) == PxwResult::eOK && restoresOk;
+			oracle.ApplyInput(tick);
+			PxwWorldStep(oracle.world, kDt);
+			expected = oracle.Capture();
+
+			restoresOk = peer.Restore(history[(tick - 1) % historyDepth]) == PxwResult::eOK && restoresOk;
+			peer.ApplyInput(tick);
+			PxwWorldStep(peer.world, kDt);
+			history[tick % historyDepth] = peer.Capture();
+		}
+
+		int firstDiff = -1;
+		bool telemetryOk = true;
+		for (int frame = 0; frame < frames; ++frame, ++tick)
+		{
+			restoresOk = oracle.Restore(expected) == PxwResult::eOK && restoresOk;
+			oracle.ApplyInput(tick);
+			PxwWorldStep(oracle.world, kDt);
+			expected = oracle.Capture();
+			PxwVehicleBodyTelemetry telemetry;
+			oracle.vehicle->GetBodyTelemetry(&telemetry);
+			oracleSpeed[tick % historyDepth] = telemetry.longitudinalSpeed;
+			maxSpeed = PxMax(maxSpeed, PxAbs(telemetry.longitudinalSpeed));
+			if (PxAbs(telemetry.longitudinalSpeed) < ctx.substepThresholdSpeed) ++belowTicks; else ++aboveTicks;
+
+			const int depth = 1 + (frame % 7);
+			for (int t = tick - depth + 1; t <= tick; ++t)
+			{
+				restoresOk = peer.Restore(history[(t - 1) % historyDepth]) == PxwResult::eOK && restoresOk;
+				// Read before the step, where a handler would: it must describe the
+				// restored tick, not the tick the peer was on before rewinding.
+				PxwVehicleBodyTelemetry restored;
+				peer.vehicle->GetBodyTelemetry(&restored);
+				if (t - 1 > warmup && t - 1 > tick - historyDepth && restored.longitudinalSpeed != oracleSpeed[(t - 1) % historyDepth])
+					telemetryOk = false;
+				peer.ApplyInput(t);
+				PxwWorldStep(peer.world, kDt);
+				history[t % historyDepth] = peer.Capture();
+			}
+			const std::vector<PxU8>& actual = history[tick % historyDepth];
+			if (firstDiff < 0 && (actual.size() != expected.size() || std::memcmp(actual.data(), expected.data(), expected.size()) != 0))
+				firstDiff = frame;
+		}
+
+		std::printf("        substeps 1 below / 4 above %.3f m/s (%d ticks below, %d above, peak %.3f m/s): %s\n",
+			ctx.substepThresholdSpeed, belowTicks, aboveTicks, maxSpeed, firstDiff < 0 ? "identical on every frame" : "diverged");
+		if (firstDiff >= 0) std::printf("            first difference at frame %d\n", firstDiff);
+		Check(restoresOk, "every vehicle restore succeeds");
+		Check(belowTicks > 0 && aboveTicks > 0, "the vehicle's forward speed crosses the substep threshold");
+		Check(telemetryOk, "body telemetry after a restore describes the restored tick [" + std::string(DriveName(engine)) + "]");
+		Check(firstDiff < 0, "a rewinding peer matches the oracle with speed-dependent substeps ["
+			+ std::string(DriveName(engine)) + ", " + SolverName() + "]");
+
+		oracle.Destroy();
+		peer.Destroy();
+	}
+
 	void RunVehicleTests(PxSolverType::Enum solver)
 	{
 		gSolverType = solver;
@@ -4625,6 +4960,8 @@ namespace
 		TestVehicleFixedDepthRollback(true, 1.0f, "engine drive, driving");
 		TestVehicleVariableDepthRollback(false, 400);
 		TestVehicleVariableDepthRollback(true, 400);
+		TestVehicleChassisCacheSurvivesRollback(false);
+		TestVehicleChassisCacheSurvivesRollback(true);
 
 		gSolverType = PxSolverType::eTGS;
 	}

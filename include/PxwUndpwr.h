@@ -198,6 +198,46 @@ namespace pxw
         PxReal impulse;   //!< Total normal impulse applied to resolve the contact.
     };
 
+    /// linkA, linkB and link value for a body that is not an articulation.
+    const PxU32 kPxwNoLink = 0xFFFFFFFFu;
+
+    /// One contact between two shapes, resolved to the bodies, the articulation links and
+    /// the shapes in contact. Matches the managed SimLinkContactEvent field-for-field
+    /// (56 bytes).
+    ///
+    /// PxwContactEvent only covers bodies whose registered actor is itself in contact, so
+    /// it reports nothing for an articulation. This one resolves any link to the
+    /// articulation that owns it. Normalised to idA < idB with the normal from A toward B,
+    /// then sorted by (idA, idB, linkA, linkB, shapeA, shapeB, point), because one pair of
+    /// articulations can produce many contacts in a step.
+    struct PxwLinkContactEvent
+    {
+        PxU32 idA;        //!< The smaller of the two stable IDs.
+        PxU32 idB;        //!< The larger of the two stable IDs.
+        PxU32 linkA;      //!< PxArticulationLink::getLinkIndex on A, or kPxwNoLink.
+        PxU32 linkB;      //!< PxArticulationLink::getLinkIndex on B, or kPxwNoLink.
+        PxU32 shapeA;     //!< Index of the shape on A's actor or link, in attach order.
+        PxU32 shapeB;     //!< Index of the shape on B's actor or link, in attach order.
+        PxVec3 point;     //!< World-space position of the deepest contact point.
+        PxVec3 normal;    //!< World-space normal at that point, from A toward B.
+        PxReal separation; //!< Separation at that point; negative when penetrating.
+        PxReal impulse;   //!< Total normal impulse over every point of this shape pair. Zero
+                          //!< for a pair that is only within contact offset: a near miss.
+    };
+
+    /// One shape found by PxwWorldSweepLinks. Matches the managed SimLinkSweepHit
+    /// field-for-field (44 bytes).
+    struct PxwLinkSweepHit
+    {
+        PxU32 stableId;
+        PxU32 kind;
+        PxU32 link;       //!< PxArticulationLink::getLinkIndex, or kPxwNoLink.
+        PxU32 shape;      //!< Index of the shape on its actor or link, in attach order.
+        PxVec3 point;     //!< World-space hit point.
+        PxVec3 normal;    //!< World-space surface normal at the hit.
+        PxReal distance;  //!< Distance to the hit; zero or negative if it started overlapping.
+    };
+
     /// Whether a trigger overlap began or ended this step. Mirrors the managed
     /// SimTriggerStatus.
     struct PxwTriggerStatus
@@ -416,6 +456,26 @@ extern "C"
     // once per step from a step handler; the buffers are cleared at the next simulate.
     // Contacts fire on replayed ticks too, so a replay produces the same sorted set.
     PHYSX_WRAPPER_API PxU32 PxwWorldDrainContacts(pxw::PxwWorld* world, pxw::PxwContactEvent* dst, PxU32 capacity);
+
+    // The same step's contacts, one per reported shape pair, with articulation links
+    // resolved. Contacts between two links of one articulation are dropped. Independent of
+    // PxwWorldDrainContacts: either or both may be called after a step.
+    //
+    // Which shapes touch is reproduced by a replay. The point, normal, separation and
+    // impulse are reproduced bit-for-bit only where the steps themselves are, which for
+    // UNDPWR means every step, original or replayed, follows a restore.
+    PHYSX_WRAPPER_API PxU32 PxwWorldDrainLinkContacts(pxw::PxwWorld* world, pxw::PxwLinkContactEvent* dst, PxU32 capacity);
+
+    // PxwWorldSweep with articulation links resolved. Every shape hit is returned, sorted
+    // by (distance, stableId, link, shape). A shape that overlaps the start pose comes back
+    // with a distance of zero or less and the direction out of the overlap as its normal.
+    // filterMask selects PxwHandleKind bits, 0 meaning all; ignoreId skips one body, 0
+    // meaning none, so a weapon can sweep without finding its owner.
+    PHYSX_WRAPPER_API PxU32 PxwWorldSweepLinks(pxw::PxwWorld* world,
+        PxU32 shape, const PxVec3* origin, const PxVec3* halfExtents, PxReal radius,
+        const PxQuat* rotation, const PxVec3* direction, PxReal maxDistance,
+        PxU32 filterMask, PxU32 ignoreId, pxw::PxwLinkSweepHit* hits, PxU32 capacity);
+
     PHYSX_WRAPPER_API PxU32 PxwWorldDrainTriggers(pxw::PxwWorld* world, pxw::PxwTriggerEvent* dst, PxU32 capacity);
 
     // ------------------------------------------------------------------ mass ----

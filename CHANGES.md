@@ -1,5 +1,16 @@
 # Native Plugin - Changes
 
+## Limb contacts and vehicle chassis cache (2026-12-23)
+
+Added `PxwWorldDrainLinkContacts` and `PxwWorldSweepLinks`. Both resolve an articulation link to
+the stable ID of its articulation plus the link and shape index, and sort on all of them. The
+older drain and sweep skip articulations and are unchanged.
+
+Vehicle snapshots now include Vehicle2's copy of the chassis state. Snapshot format is version 7;
+versions 5 and 6 belonged to builds that were never committed, so peers must upgrade together.
+
+No PhysX SDK change: `PhysX_64.dll` is built from the committed `5.6.1_protomotions` source.
+
 ## SMPL humanoid interaction rollback (2026-09-26)
 
 Added a native pair of 24-link, 69-DOF humanoids using physical descriptors extracted from

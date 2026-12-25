@@ -24,6 +24,24 @@ namespace pxw
 			PxVehicleAutoboxState    autobox;  // time since last automatic shift
 			PxVehicleClutchSlipState clutch;   // clutch slip
 		};
+
+		// Vehicle2's copy of the chassis state. The PhysX actor begin component overwrites
+		// it from the actor at the start of every vehicle step, but it is read before that:
+		// PxwVehicle::Step picks the substep count from its forward speed, and body/drive
+		// telemetry report it. Without it in the snapshot, those reads after a restore see
+		// the state from before the rewind, so a replay depends on the rewind depth.
+		struct VehicleBodySnapshot
+		{
+			PxVehicleRigidBodyState chassis;
+		};
+
+		// Zeroed first: setToDefault leaves the previous-velocity fields unset, and every
+		// byte of this state is now snapshotted and hashed.
+		void ResetChassisCache(PxVehicleRigidBodyState& state)
+		{
+			std::memset(&state, 0, sizeof(state));
+			state.setToDefault();
+		}
 	}
 
 	PxU32 PxwVehicleSnapshotSize(PxwVehicleDriveMode::Enum driveMode, PxU32 nbWheels)
@@ -31,6 +49,7 @@ namespace pxw
 		PxU32 size = nbWheels * static_cast<PxU32>(sizeof(VehicleWheelSnapshot));
 		if (driveMode == PxwVehicleDriveMode::eENGINE)
 			size += static_cast<PxU32>(sizeof(VehicleEngineSnapshot));
+		size += static_cast<PxU32>(sizeof(VehicleBodySnapshot));
 		return size;
 	}
 
@@ -636,6 +655,8 @@ namespace pxw
 			ok = mDirect->initialize(*physics, cooking, *mat, true, mChassisGeometry, mWheelShapes);
 		}
 
+		if (ok)
+			ResetChassisCache(ActorVehicle()->mBaseState.rigidBodyState);
 		mFinalized = ok;
 		return ok;
 	}
@@ -683,6 +704,7 @@ namespace pxw
 		if (!mFinalized) return;
 		PhysXActorVehicle* v = ActorVehicle();
 		v->mBaseState.setToDefault();
+		ResetChassisCache(v->mBaseState.rigidBodyState);
 		v->mCommandState.setToDefault();
 		if (mEngine)
 		{
@@ -949,6 +971,12 @@ namespace pxw
 			cursor += sizeof(es);
 		}
 
+		VehicleBodySnapshot bs;
+		std::memset(&bs, 0, sizeof(bs));
+		bs.chassis = v->mBaseState.rigidBodyState;
+		std::memcpy(cursor, &bs, sizeof(bs));
+		cursor += sizeof(bs);
+
 		return true;
 	}
 
@@ -981,6 +1009,11 @@ namespace pxw
 			mEngine->mEngineDriveState.autoboxState = es.autobox;
 			mEngine->mEngineDriveState.clutchState = es.clutch;
 		}
+
+		VehicleBodySnapshot bs;
+		std::memcpy(&bs, cursor, sizeof(bs));
+		cursor += sizeof(bs);
+		v->mBaseState.rigidBodyState = bs.chassis;
 
 		return true;
 	}
